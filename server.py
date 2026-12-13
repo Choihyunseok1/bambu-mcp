@@ -1,15 +1,20 @@
 """Bambu Local MCP | Windows, Python 3.10+, Bambu Lab P1S/P2S
 
-Install Bambu Studio for background slicing. For cloud printing, sign in
-to Bambu Connect or Bambu Studio with the account you use in Bambu Handy:
-https://wiki.bambulab.com/en/software/bambu-connect
+This Windows stdio server uses Bambu Studio for slicing and voska/bambu
+for LAN printing. The optional C++ bridge uses Studio's NetworkAgent
+interface to list account printers and check live AMS slots and print state.
+It requires Bambu Studio 02.07.01.62 and networking plugin 02.07.01.51.
+Sign in to Studio and run python build_cloud.py in a VS 2022 x64 developer
+shell. The build downloads two checksum-pinned headers. Install the Bambu
+networking plugin through Studio.
 
 Register the server with Codex:
     codex mcp add bambu-local -- python -X utf8 "<absolute path to server.py>"
 
 Put STL or sliced .gcode.3mf files in the prints directory next to this
 file, or set BAMBU_MCP_FILES to your preferred model directory. Use
-slice_stl and job_status for slicing. Set BAMBU_STUDIO for custom installs.
+open_stl to preview a model in Bambu Studio, or slice_stl and job_status
+for slicing. Set BAMBU_STUDIO for custom installs.
 
 In the default cloud mode, prepare_cloud_print verifies the file without
 opening an app. After inspecting that the actual bed is clear, pass the
@@ -17,19 +22,35 @@ returned SHA-256 and the same file to open_cloud_print. The tool opens
 the file in the official app. Select the account-bound printer, verify
 the plate is still clear and start the print in that app.
 
-For LAN printing, explicitly set BAMBU_MCP_MODE=lan. Install bambu CLI
+For account printers, run cloud_printers, cloud_printer_status and
+cloud_preflight. start_cloud_print accepts a persistent request_id.
+Use job_status to track dispatch and cloud_printer_status for live progress.
+If Studio restricts cloud sending to signed applications (-26), use
+open_cloud_print to hand off the exact file to Studio, or use lan_preflight
+and lan_start_print for a separately provisioned LAN printer. No fallback
+ever automatically retries a physical job.
+
+For LAN printing, install bambu CLI
 v0.3.0 on PATH or next to this file (or set BAMBU_CLI):
 https://github.com/voska/bambu/releases/tag/v0.3.0
-Use LAN Only / Developer Mode where applicable, register_printer, then
-save the LAN access code in the OS keychain. In PowerShell 7:
+Use cloud_register_lan before switching modes or lan_register_printer
+with the local device details. Enable LAN Only and Developer Mode on the
+printer, then save the LAN access code in the OS keychain. In PowerShell 7:
     (Read-Host 'LAN access code' -MaskInput) | bambu auth set <nickname> --config "$env:LOCALAPPDATA/BambuLocalMCP/printers.toml"
 
-Run printer_status and preflight before start_print. Print submission uses
-an AMS slot, a 0.4 mm nozzle, Bambu PLA Basic, and a Textured PEI plate.
-Only confirm a clear plate after checking the actual printer.
+Run lan_printer_status and lan_preflight before lan_start_print. Use
+lan_print_once for a SHA-256 and AMS color check with duplicate protection.
+The same workflow is available via python print_once.py --help.
+The v0.3.0 LAN CLI requires the printer to report sdcard=true. For a
+printer using internal storage only, open the prepared file in Studio.
+Use one PLA Basic or Generic PLA filament, a 0.4 mm nozzle and Textured PEI.
+With BAMBU_MCP_MODE=lan the server exposes only local tools and omits the
+lan_ prefix. Only confirm a clear plate after checking the actual printer.
 """
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import hashlib
 import ipaddress
 import json
@@ -48,6 +69,9 @@ from uuid import uuid4
 import winreg
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+
+import cloud_print
+import print_once
 
 APP = Path(__file__).resolve().parent
 FILES = Path(os.environ.get("BAMBU_MCP_FILES", APP / "prints")).resolve()
@@ -204,10 +228,16 @@ def cloud_status() -> dict:
         command = ""
     connect_available = bool(command.strip())
     studio_available = STUDIO.is_file()
-    app = "Bambu Connect" if connect_available else "Bambu Studio" if studio_available else None
+    app = None
+    if studio_available:
+        app = "Bambu Studio"
+    if connect_available and not studio_available:
+        app = "Bambu Connect"
     return {"mode": "cloud", "app": app, "bambu_connect_installed": connect_available,
-            "bambu_studio_installed": studio_available, "account_check": "in_official_app",
-            "manual_start_required": True, "documentation": CONNECT_DOC}
+            "bambu_studio_installed": studio_available, "account_check": "cloud_printers",
+            "cloud_reader_installed": cloud_print.BRIDGE.is_file(),
+            "manual_start_required": not cloud_print.BRIDGE.is_file() or cloud_print.signing_blocked(sys.modules[__name__]),
+            "documentation": CONNECT_DOC}
 
 
 def cloud_package(value: str) -> tuple[Path, str]:
@@ -228,6 +258,98 @@ def cloud_prepare(path: str) -> dict:
             "sha256": digest(package), "bed_check_required": True, "print_started": False}
 
 
+def studio_window() -> tuple[int, int] | None:
+    """Find the first established Studio window for this installation on this desktop."""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+    user32.GetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+    user32.GetPropW.restype = wintypes.HANDLE
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+    ]
+    filetime_ptr = ctypes.POINTER(wintypes.FILETIME)
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [filetime_ptr] * 4
+    matches = []
+
+    @enum_proc
+    def visit(hwnd, _):
+        if not (user32.GetPropW(hwnd, "Instance_Hash_Major") or user32.GetPropW(hwnd, "Instance_Hash_Minor")):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not handle:
+            return True
+        try:
+            image = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(image))
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
+                return True
+            if Path(image.value) != STUDIO:
+                return True
+            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if kernel32.GetProcessTimes(
+                handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)
+            ):
+                start = (created.dwHighDateTime << 32) | created.dwLowDateTime
+                matches.append((start, hwnd, pid.value))
+        finally:
+            kernel32.CloseHandle(handle)
+        return True
+
+    user32.EnumWindows(visit, 0)
+    if not matches:
+        return None
+    _, hwnd, pid = min(matches)
+    return hwnd, pid
+
+
+def bring_studio_forward(hwnd: int) -> None:
+    user32 = ctypes.windll.user32
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)
+    user32.SetForegroundWindow(hwnd)
+
+
+def open_in_studio(path: Path | None = None) -> tuple[int, bool]:
+    if not STUDIO.is_file():
+        raise ValueError("Install Bambu Studio or set BAMBU_STUDIO to its executable.")
+    existing = studio_window()
+    if existing:
+        hwnd, pid = existing
+        # The Windows build has no verified file-import handler for an existing session.
+        bring_studio_forward(hwnd)
+        return pid, True
+    args = [str(STUDIO)]
+    if path is not None:
+        args.append(str(path))
+    child = subprocess.Popen(args, cwd=STUDIO.parent,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return child.pid, False
+
+
+def focus_studio() -> dict:
+    pid, reused = open_in_studio()
+    return {"state": "reused" if reused else "opening", "app": "Bambu Studio",
+            "pid": pid, "print_started": False}
+
+
+def stl_open(path: str) -> dict:
+    source = local_file(path, ".stl")
+    pid, reused = open_in_studio(source)
+    return {"state": "ready_for_file_open" if reused else "opening", "app": "Bambu Studio",
+            "file": source.name, "path": str(source), "pid": pid, "print_started": False}
+
+
 def cloud_open(path: str, sha256: str, plate_clear: bool) -> dict:
     if plate_clear is not True:
         raise ValueError("Inspect the physical build plate for previous prints and debris before continuing.")
@@ -240,13 +362,18 @@ def cloud_open(path: str, sha256: str, plate_clear: bool) -> dict:
                           "version": "1.0.0"}, quote_via=quote)
         os.startfile(f"{CONNECT_SCHEME}://import-file?{args}")
     elif app == "Bambu Studio":
-        subprocess.Popen([str(STUDIO), str(package)], cwd=STUDIO.parent,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Pass the actual sliced file via argv, even if another project is already open.
+        child = subprocess.Popen([str(STUDIO), str(package)], cwd=STUDIO.parent,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+        return {"state": "handed_off", "app": app, "pid": child.pid, "file": package.name,
+                "model": model, "path": str(package), "print_started": False,
+                "next": "Select the verified printer and AMS slot in Studio and start the plate."}
     else:
         raise ValueError(f"Install Bambu Connect or Bambu Studio. {CONNECT_DOC}")
-    return {"state": "handed_off", "app": app, "model": model, "file": package.name,
-            "next": "Select the account-bound printer and verify its bed is clear before sending in the app.",
-            "print_started": False}
+    next_step = "Select the account-bound printer and verify its bed is clear before sending in the app."
+    return {"state": "handed_off", "app": app, "model": model,
+            "file": package.name, "path": str(package), "next": next_step, "print_started": False}
 
 
 def job_folder(kind: str) -> Path:
@@ -361,7 +488,7 @@ def slice_work(folder: Path, values: dict) -> dict:
             centered_model(source, model_file, values["rotate_z"], offset)
             try:
                 adjusted = slice_once(retry)
-            except (OSError, ValueError, KeyError, BadZipFile, subprocess.SubprocessError):
+            except (OSError, ValueError, KeyError, ET.ParseError, BadZipFile, subprocess.SubprocessError):
                 if margin < 0:
                     raise
             else:
@@ -390,7 +517,7 @@ def printer_add(name: str, ip: str, serial: str, model: str) -> dict:
 
 def selected(name: str, package: Path) -> dict:
     devices = cli("printer", "list").get("printers", [])
-    printer = next((info for info in devices if info["name"] == name), None)
+    printer = next((info for info in (devices or []) if info["name"] == name), None)
     if not printer:
         raise ValueError("The requested printer has not been registered.")
     if printer["model"] not in MODELS or float(printer["nozzle"]) != .4 or printer["plate"] != "textured_plate":
@@ -441,10 +568,17 @@ def print_work(values: dict) -> dict:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
             raise ValueError("A print submission is already running for this printer.") from None
-        dry = cli("print", "send", str(p), *args, "--dry-run")
-        if dry["exit_code"] != 0:
-            return {"state": "preflight_failed", "details": dry}
-        result = cli("print", "send", str(p), *args, "--confirm", "--wait", "90s", timeout=180)
+        return send_lan(p, args)
+
+
+def send_lan(p: Path, args: list[str]) -> dict:
+    dry = cli("print", "send", str(p), *args, "--dry-run")
+    checks = dry.get("preflight") or {}
+    if (dry["exit_code"] != 0 or dry.get("dry_run") is not True or dry.get("sent") is not False
+            or checks.get("result") != "PASS" or checks.get("strict") is not True
+            or checks.get("slots") != [args[args.index("--slot") + 1]]):
+        return {"state": "preflight_failed", "details": dry}
+    result = cli("print", "send", str(p), *args, "--confirm", "--wait", "90s", timeout=180)
     return {"state": "started" if result["exit_code"] == 0 else "check_printer", "details": result}
 
 
@@ -454,9 +588,14 @@ def worker(kind: str, job_id: str) -> None:
     save(folder / "state.json", state)
     try:
         values = data(folder / "input.json")
-        updates = slice_work(folder, values) if kind == "slice" else print_work(values)
+        if kind == "cloud_print":
+            updates = cloud_print.dispatch(sys.modules[__name__], folder, values)
+        elif kind == "lan_once":
+            updates = print_once.dispatch(sys.modules[__name__], folder, values)
+        else:
+            updates = slice_work(folder, values) if kind == "slice" else print_work(values)
         state.update(updates)
-    except (OSError, ValueError, KeyError, BadZipFile, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, ET.ParseError, BadZipFile, subprocess.SubprocessError) as error:
         state.update(state="failed", error=str(error))
     save(folder / "state.json", state)
 
@@ -465,10 +604,15 @@ STRING = {"type": "string"}
 MODEL = {"type": "string", "enum": MODELS}
 PRINT = {"path": STRING, "printer": STRING, "ams_slot": STRING}
 TOOLS = {
+    "focus_studio": ("Bring the existing Bambu Studio window forward for account access, or open Studio.",
+                     {}, [], focus_studio),
+    "open_stl": ("Open an STL in a new Studio session or focus the existing session and return the file path. "
+                 "Does not slice or send a print.",
+                 {"path": STRING}, ["path"], stl_open),
     "slice_stl": ("Queue a background Bambu Studio slice from a local STL. 0.4 mm Textured PEI, PLA Basic, 0.20 mm.",
                   {"path": STRING, "model": MODEL, "rotate_z": {"type": "boolean"}}, ["path", "model"], slice_start),
     "job_status": ("Read the current state of a background slice or print dispatch.",
-                   {"job_id": STRING}, ["job_id"], lambda job_id: data(find_job(job_id) / "state.json")),
+                   {"job_id": STRING}, ["job_id"], lambda job_id: cloud_print.job_status(sys.modules[__name__], job_id)),
 }
 CLOUD_TOOLS = {
     "cloud_status": ("Detect the official app for Bambu account printing. The app shows account and printer status.",
@@ -495,8 +639,45 @@ LAN_TOOLS = {
     "start_print": ("Send the exact approved print file after checking a clear plate and live device preflight.",
                     {**PRINT, "plate_clear": {"type": "boolean"}}, [*PRINT, "plate_clear"], print_start),
 }
-TOOLS.update(CLOUD_TOOLS if MODE == "cloud" else LAN_TOOLS)
-READ_ONLY_TOOLS = {"cloud_status", "prepare_cloud_print", "discover_printers", "list_printers",
+
+
+def with_server(fn):
+    return lambda **kw: fn(sys.modules[__name__], **kw)
+
+
+CLOUD_PRINT = {**PRINT, "sha256": STRING}
+CLOUD_START = {**CLOUD_PRINT, "plate_clear": {"type": "boolean"}, "request_id": STRING}
+LAN_TOOLS["print_once"] = (
+    "Submit one approved LAN plate with an exact SHA-256, AMS color and material check. "
+    "Use the same request_id on retries. Check job_status for the result.",
+    CLOUD_START, list(CLOUD_START), with_server(print_once.start))
+CLOUD_TOOLS.update({
+    "cloud_register_lan": ("Save the address and serial of one account printer under a local name. "
+                           "The printer's network mode and access code are managed separately.",
+                           {"printer": STRING, "name": STRING}, ["printer", "name"],
+                           with_server(cloud_print.register_lan)),
+    "cloud_printers": ("List account-bound printers with the signed Studio networking plugin, without opening windows.",
+                       {}, [], lambda: cloud_print.native(sys.modules[__name__], "list")),
+    "cloud_printer_status": ("Read fresh printer state, current task, HMS, nozzle and loaded AMS slots without starting a print.",
+                             {"printer": STRING}, ["printer"],
+                             lambda printer: cloud_print.native(sys.modules[__name__], "status", printer=printer)),
+    "cloud_preflight": ("Verify prepared file hash, model, printer idle, nozzle and exact AMS PLA preset and color. Never starts a print.",
+                        CLOUD_PRINT, list(CLOUD_PRINT), with_server(cloud_print.preflight)),
+    "start_cloud_print": ("Request one print after explicit authorization and clear-bed confirmation. Signed-client restrictions may require open_cloud_print. "
+                          "Use the exact printer name, slot such as A2, prepared SHA-256, and a unique request_id. "
+                          "Reuse that ID on retries. Check job_status and cloud_printer_status before any further print.",
+                          CLOUD_START, list(CLOUD_START), with_server(cloud_print.start)),
+})
+
+
+if MODE == "cloud":
+    TOOLS.update(CLOUD_TOOLS)
+    # Keep registered LAN devices usable without changing the global server mode.
+    TOOLS.update({"lan_" + key: value for key, value in LAN_TOOLS.items()})
+else:
+    TOOLS.update(LAN_TOOLS)
+READ_ONLY_TOOLS = {"lan_discover_printers", "lan_list_printers", "lan_printer_status", "lan_preflight",
+                   "cloud_printers", "cloud_printer_status", "cloud_preflight", "cloud_status", "prepare_cloud_print", "discover_printers", "list_printers",
                    "printer_status", "preflight", "job_status"}
 
 
@@ -510,7 +691,7 @@ def rpc(message: dict) -> dict:
     if name == "initialize":
         version = params.get("protocolVersion")
         return {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
-                "serverInfo": {"name": "bambu-local", "version": "1.1.0"},
+                "serverInfo": {"name": "bambu-local", "version": "1.2.0"},
                 "capabilities": {"tools": {"listChanged": False}}}
     if name == "ping":
         return {}
@@ -533,7 +714,7 @@ def rpc(message: dict) -> dict:
                     raise ValueError(f"Invalid {field}.")
             result = fn(**args)
             return text_result(result, result.get("exit_code", 0) != 0)
-        except (KeyError, ValueError, OSError, BadZipFile, subprocess.SubprocessError) as exc:
+        except (KeyError, ValueError, OSError, ET.ParseError, BadZipFile, subprocess.SubprocessError) as exc:
             return text_result({"error": str(exc)}, True)
     raise LookupError("Method not found")
 
